@@ -230,7 +230,9 @@ const elements = {
     prodBodyColor: document.getElementById('prod-body-color'),
     prodDesign: document.getElementById('prod-design'),
     prodRetailPrice: document.getElementById('prod-retail-price'),
+    prodWholesaleRate: document.getElementById('prod-wholesale-rate'),
     prodWholesalePrice: document.getElementById('prod-wholesale-price'),
+    ratePresetBtns: document.querySelectorAll('.btn-rate-preset'),
     prodIsVisible: document.getElementById('prod-is-visible'),
     prodImagesSection: document.getElementById('prod-images-section'),
     prodAutoResize: document.getElementById('prod-auto-resize'),
@@ -1552,8 +1554,32 @@ function renderExistingProductImages(prod) {
     });
 }
 
+function calcWholesaleFromRetail() {
+    if (!elements.prodRetailPrice || !elements.prodWholesaleRate || !elements.prodWholesalePrice) return;
+    const retailStr = elements.prodRetailPrice.value.trim();
+    if (retailStr === '') {
+        elements.prodWholesalePrice.value = '';
+        return;
+    }
+    const retail = parseFloat(retailStr);
+    const rate = parseFloat(elements.prodWholesaleRate.value);
+    if (!isNaN(retail) && retail >= 0 && !isNaN(rate) && rate >= 0) {
+        elements.prodWholesalePrice.value = String(Math.round((retail * rate) / 100));
+    }
+}
+
+function updateRateFromWholesale() {
+    if (!elements.prodRetailPrice || !elements.prodWholesaleRate || !elements.prodWholesalePrice) return;
+    const retail = parseFloat(elements.prodRetailPrice.value);
+    const wholesale = parseFloat(elements.prodWholesalePrice.value);
+    if (!isNaN(retail) && retail > 0 && !isNaN(wholesale) && wholesale >= 0) {
+        elements.prodWholesaleRate.value = String(Math.round((wholesale / retail) * 1000) / 10);
+    }
+}
+
 function openProductModal(prod = null) {
     clearProductModalFiles();
+    const savedRate = localStorage.getItem('admin_wholesale_rate') || '60';
     if (prod) {
         elements.productModalTitle.textContent = `✏️ 商品編集（#${prod.item_number} ${prod.product_code}）`;
         elements.prodEditId.value = prod.id;
@@ -1565,6 +1591,13 @@ function openProductModal(prod = null) {
         elements.prodDesign.value = prod.design || '1パターン';
         elements.prodRetailPrice.value = prod.retail_price ?? '';
         elements.prodWholesalePrice.value = prod.wholesale_price ?? '';
+        if (elements.prodWholesaleRate) {
+            if (prod.retail_price > 0 && prod.wholesale_price >= 0) {
+                elements.prodWholesaleRate.value = String(Math.round((prod.wholesale_price / prod.retail_price) * 1000) / 10);
+            } else {
+                elements.prodWholesaleRate.value = savedRate;
+            }
+        }
         elements.prodIsVisible.checked = Boolean(prod.is_visible);
         renderExistingProductImages(prod);
     } else {
@@ -1578,6 +1611,7 @@ function openProductModal(prod = null) {
         elements.prodDesign.value = '1パターン';
         elements.prodRetailPrice.value = '';
         elements.prodWholesalePrice.value = '';
+        if (elements.prodWholesaleRate) elements.prodWholesaleRate.value = savedRate;
         elements.prodIsVisible.checked = true;
         renderExistingProductImages(null);
     }
@@ -1697,6 +1731,9 @@ async function saveProduct() {
         }
 
         showToast(editId ? "商品を更新しました！" : "新しい商品を登録し本番反映しました！");
+        if (elements.prodWholesaleRate && elements.prodWholesaleRate.value.trim() !== '') {
+            localStorage.setItem('admin_wholesale_rate', elements.prodWholesaleRate.value.trim());
+        }
         closeProductModal();
         await Promise.all([loadProductMaster(), loadPrintMaster()]);
     } catch (error) {
@@ -1832,6 +1869,28 @@ document.addEventListener('DOMContentLoaded', () => {
     if (elements.productModal) {
         elements.productModal.addEventListener('click', (e) => {
             if (e.target === elements.productModal) closeProductModal();
+        });
+    }
+    if (elements.prodRetailPrice) elements.prodRetailPrice.addEventListener('input', calcWholesaleFromRetail);
+    if (elements.prodWholesaleRate) {
+        elements.prodWholesaleRate.addEventListener('input', () => {
+            if (elements.prodWholesaleRate.value.trim() !== '') {
+                localStorage.setItem('admin_wholesale_rate', elements.prodWholesaleRate.value.trim());
+            }
+            calcWholesaleFromRetail();
+        });
+    }
+    if (elements.prodWholesalePrice) elements.prodWholesalePrice.addEventListener('input', updateRateFromWholesale);
+    if (elements.ratePresetBtns) {
+        elements.ratePresetBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+                const rate = btn.getAttribute('data-rate');
+                if (elements.prodWholesaleRate && rate) {
+                    elements.prodWholesaleRate.value = rate;
+                    localStorage.setItem('admin_wholesale_rate', rate);
+                    calcWholesaleFromRetail();
+                }
+            });
         });
     }
     if (elements.prodFileFront) elements.prodFileFront.addEventListener('change', () => renderFilePreview(elements.prodFileFront, elements.prodPreviewFront));

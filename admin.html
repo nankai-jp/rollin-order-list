@@ -527,8 +527,18 @@
                     <input type="number" id="prod-retail-price" min="0" step="1" placeholder="例: 11800" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
                 </div>
                 <div>
-                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">卸価格（下代）</label>
-                    <input type="number" id="prod-wholesale-price" min="0" step="1" placeholder="例: 7080" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">掛け率（%）</label>
+                    <div style="display: flex; gap: 0.35rem; align-items: center;">
+                        <input type="number" id="prod-wholesale-rate" min="0" max="100" step="0.5" value="60" placeholder="60" style="width: 80px; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                        <span style="font-size: 0.85rem; color: var(--text-secondary);">%</span>
+                        <button type="button" class="btn btn-secondary btn-rate-preset" data-rate="55" style="padding: 0.3rem 0.45rem; font-size: 0.75rem;">55%</button>
+                        <button type="button" class="btn btn-secondary btn-rate-preset" data-rate="60" style="padding: 0.3rem 0.45rem; font-size: 0.75rem;">60%</button>
+                        <button type="button" class="btn btn-secondary btn-rate-preset" data-rate="65" style="padding: 0.3rem 0.45rem; font-size: 0.75rem;">65%</button>
+                    </div>
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">卸価格（下代・自動算出）</label>
+                    <input type="number" id="prod-wholesale-price" min="0" step="1" placeholder="販売価格 × 掛け率" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
                 </div>
             </div>
 
@@ -829,6 +839,6 @@
         <span class="toast-message" id="toast-message"></span>
     </div>
 
-    <script src="admin.js?v=20261219_1"></script>
+    <script src="admin.js?v=20261219_2"></script>
 </body>
 </html>
