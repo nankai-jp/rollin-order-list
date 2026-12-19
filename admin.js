@@ -209,7 +209,41 @@ const elements = {
     newMakerCode: document.getElementById('new-maker-code'),
     newMakerPassword: document.getElementById('new-maker-password'),
     btnCreateMaker: document.getElementById('btn-create-maker'),
-    makerCreateSelect: document.getElementById('maker-create-select')
+    makerCreateSelect: document.getElementById('maker-create-select'),
+
+    // 商品マスタ管理
+    productSearchInput: document.getElementById('product-search-input'),
+    productShowHidden: document.getElementById('product-show-hidden'),
+    btnExportProductsCsv: document.getElementById('btn-export-products-csv'),
+    btnOpenProductCreate: document.getElementById('btn-open-product-create'),
+    productMasterSummary: document.getElementById('product-master-summary'),
+    productMasterTbody: document.getElementById('product-master-tbody'),
+    productModal: document.getElementById('product-modal'),
+    closeProductModalBtn: document.getElementById('close-product-modal-btn'),
+    productModalTitle: document.getElementById('product-modal-title'),
+    prodEditId: document.getElementById('prod-edit-id'),
+    prodItemNumber: document.getElementById('prod-item-number'),
+    prodCategory: document.getElementById('prod-category'),
+    prodCategoryList: document.getElementById('prod-category-list'),
+    prodCode: document.getElementById('prod-code'),
+    prodName: document.getElementById('prod-name'),
+    prodBodyColor: document.getElementById('prod-body-color'),
+    prodDesign: document.getElementById('prod-design'),
+    prodRetailPrice: document.getElementById('prod-retail-price'),
+    prodWholesalePrice: document.getElementById('prod-wholesale-price'),
+    prodIsVisible: document.getElementById('prod-is-visible'),
+    prodImagesSection: document.getElementById('prod-images-section'),
+    prodAutoResize: document.getElementById('prod-auto-resize'),
+    prodExistingImagesWrap: document.getElementById('prod-existing-images-wrap'),
+    prodExistingImages: document.getElementById('prod-existing-images'),
+    prodFileFront: document.getElementById('prod-file-front'),
+    prodFileBack: document.getElementById('prod-file-back'),
+    prodFileExtra: document.getElementById('prod-file-extra'),
+    prodPreviewFront: document.getElementById('prod-preview-front'),
+    prodPreviewBack: document.getElementById('prod-preview-back'),
+    prodPreviewExtra: document.getElementById('prod-preview-extra'),
+    btnProductCancel: document.getElementById('btn-product-cancel'),
+    btnProductSave: document.getElementById('btn-product-save')
 };
 
 // トースト通知を表示
@@ -237,6 +271,7 @@ async function initAuth() {
             // 初期タブデータのロード
             loadMakerHistory();
             loadPrintMaster();
+            loadProductMaster();
             loadMakers();
             updateSystemStatus(); // システム接続情報の更新
         } else {
@@ -267,6 +302,7 @@ async function handleLogin() {
         elements.adminDashboard.style.display = 'block';
         loadMakerHistory();
         loadPrintMaster();
+        loadProductMaster();
         loadMakers();
         updateSystemStatus(); // システム接続情報の更新
         showToast("ログインに成功しました。");
@@ -841,7 +877,9 @@ function renderMakerCreateList() {
         if (images.length > 0) {
             imgHtml = `<div style="display: flex; gap: 4px; justify-content: center; align-items: center; flex-wrap: wrap;">`;
             images.forEach(imgUrl => {
-                imgHtml += `<img src="${imgUrl}" alt="${item.product_name}" class="col-thumb-img" style="width: 35px; height: 35px; object-fit: cover; border-radius: 4px; cursor: pointer;" onclick="window.open('${imgUrl}', '_blank')">`;
+                const safeUrl = imgUrl.replace(/'/g, "\\'");
+                const safeAlt = (item.product_name || "").replace(/"/g, "&quot;");
+                imgHtml += `<img src="${imgUrl}" alt="${safeAlt}" class="col-thumb-img" style="width: 35px; height: 35px; object-fit: cover; border-radius: 4px; cursor: pointer;" onclick="window.open('${safeUrl}', '_blank')">`;
             });
             imgHtml += `</div>`;
         } else {
@@ -954,7 +992,7 @@ elements.btnMakerCreateCancel.addEventListener('click', () => {
 // ==========================================================================
 async function loadPrintMaster() {
     try {
-        const response = await fetch('/api/orders');
+        const response = await fetch(`/api/orders?include_hidden=1&token=${encodeURIComponent(adminState.token)}`);
         if (!response.ok) throw new Error("商品マスタのロードに失敗しました。");
         const data = await response.json();
         // valuesが存在する編集可能行だけをマスタとしてキャッシュ
@@ -1330,6 +1368,409 @@ async function deleteMaker(makerId) {
 }
 
 
+// ==========================================================================
+// 【新規】商品マスタ管理 (Tab 5)
+// ==========================================================================
+let productMasterState = {
+    products: [],
+    categories: [],
+    nextItemNumber: "1"
+};
+
+function escapeHtmlAttr(str) {
+    return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+}
+
+async function loadProductMaster() {
+    try {
+        const response = await fetch(`/api/admin/products?token=${encodeURIComponent(adminState.token)}`);
+        if (!response.ok) throw new Error("商品マスタの取得に失敗しました。");
+        const data = await response.json();
+        productMasterState.products = data.products || [];
+        productMasterState.categories = data.categories || [];
+        productMasterState.nextItemNumber = data.next_item_number || "1";
+
+        if (elements.prodCategoryList) {
+            elements.prodCategoryList.innerHTML = '';
+            productMasterState.categories.forEach(cat => {
+                const opt = document.createElement('option');
+                opt.value = cat;
+                elements.prodCategoryList.appendChild(opt);
+            });
+        }
+        renderProductMaster();
+    } catch (error) {
+        console.error("loadProductMaster error:", error);
+        showToast(error.message, "error");
+    }
+}
+
+function renderProductMaster() {
+    if (!elements.productMasterTbody) return;
+    const query = (elements.productSearchInput ? elements.productSearchInput.value : '').toLowerCase().trim();
+    const showHidden = elements.productShowHidden ? elements.productShowHidden.checked : true;
+
+    const filtered = productMasterState.products.filter(p => {
+        if (!showHidden && !p.is_visible) return false;
+        if (!query) return true;
+        return (
+            (p.product_code || '').toLowerCase().includes(query) ||
+            (p.product_name || '').toLowerCase().includes(query) ||
+            (p.category || '').toLowerCase().includes(query) ||
+            (p.body_color || '').toLowerCase().includes(query)
+        );
+    });
+
+    if (elements.productMasterSummary) {
+        const visibleCount = productMasterState.products.filter(p => p.is_visible).length;
+        elements.productMasterSummary.textContent =
+            `登録数: ${productMasterState.products.length}件（公開中: ${visibleCount}件 / 非公開: ${productMasterState.products.length - visibleCount}件） / 表示中: ${filtered.length}件`;
+    }
+
+    elements.productMasterTbody.innerHTML = '';
+    if (filtered.length === 0) {
+        elements.productMasterTbody.innerHTML = `
+            <tr>
+                <td colspan="11" style="text-align: center; padding: 2rem; color: var(--text-secondary);">
+                    該当する商品がありません。
+                </td>
+            </tr>
+        `;
+        return;
+    }
+
+    filtered.forEach(prod => {
+        const tr = document.createElement('tr');
+        if (!prod.is_visible) {
+            tr.style.opacity = '0.6';
+        }
+
+        const images = prod.images || [];
+        let imgHtml = '';
+        if (images.length > 0) {
+            imgHtml = `<div style="display: flex; gap: 4px; justify-content: center; align-items: center; flex-wrap: wrap;">`;
+            images.slice(0, 3).forEach(imgUrl => {
+                const safeUrl = imgUrl.replace(/'/g, "\\'");
+                const safeAlt = escapeHtmlAttr(prod.product_name);
+                imgHtml += `<img src="${imgUrl}" alt="${safeAlt}" class="col-thumb-img" style="width: 36px; height: 36px; object-fit: cover; border-radius: 5px; cursor: pointer;" onclick="window.open('${safeUrl}', '_blank')">`;
+            });
+            if (images.length > 3) {
+                imgHtml += `<span style="font-size: 0.72rem; color: var(--text-secondary);">+${images.length - 3}</span>`;
+            }
+            imgHtml += `</div>`;
+        } else {
+            imgHtml = `<span style="color: var(--text-secondary); opacity: 0.4;">未登録</span>`;
+        }
+
+        const statusBadge = prod.is_visible
+            ? `<span class="badge badge-success">公開中</span>`
+            : `<span class="badge badge-warning">非公開</span>`;
+
+        const toggleLabel = prod.is_visible ? '非公開' : '公開';
+
+        tr.innerHTML = `
+            <td style="text-align: center; font-weight: 600;">${escapeHtmlAttr(prod.item_number)}</td>
+            <td style="text-align: center; vertical-align: middle;">${imgHtml}</td>
+            <td>${escapeHtmlAttr(prod.category)}</td>
+            <td style="font-weight: 700; font-family: monospace;">${escapeHtmlAttr(prod.product_code)}</td>
+            <td style="max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtmlAttr(prod.product_name)}">${escapeHtmlAttr(prod.product_name)}</td>
+            <td>${escapeHtmlAttr(prod.body_color)}</td>
+            <td>${escapeHtmlAttr(prod.design)}</td>
+            <td style="text-align: right;">¥${Number(prod.retail_price || 0).toLocaleString()}</td>
+            <td style="text-align: right;">¥${Number(prod.wholesale_price || 0).toLocaleString()}</td>
+            <td style="text-align: center;">${statusBadge}</td>
+            <td style="text-align: center; white-space: nowrap;">
+                <button class="btn btn-secondary btn-prod-edit" style="padding: 0.25rem 0.5rem; font-size: 0.8rem;">✏️ 編集</button>
+                <button class="btn btn-secondary btn-prod-toggle" style="padding: 0.25rem 0.5rem; font-size: 0.8rem;">${toggleLabel}</button>
+                <button class="btn btn-secondary btn-prod-delete" style="padding: 0.25rem 0.45rem; font-size: 0.8rem; color: var(--danger); border-color: rgba(239, 68, 68, 0.2);">🗑️</button>
+            </td>
+        `;
+
+        tr.querySelector('.btn-prod-edit').addEventListener('click', () => openProductModal(prod));
+        tr.querySelector('.btn-prod-toggle').addEventListener('click', () => toggleProductVisibility(prod));
+        tr.querySelector('.btn-prod-delete').addEventListener('click', () => deleteProduct(prod));
+        elements.productMasterTbody.appendChild(tr);
+    });
+}
+
+function clearProductModalFiles() {
+    if (elements.prodFileFront) elements.prodFileFront.value = '';
+    if (elements.prodFileBack) elements.prodFileBack.value = '';
+    if (elements.prodFileExtra) elements.prodFileExtra.value = '';
+    if (elements.prodPreviewFront) elements.prodPreviewFront.innerHTML = '';
+    if (elements.prodPreviewBack) elements.prodPreviewBack.innerHTML = '';
+    if (elements.prodPreviewExtra) elements.prodPreviewExtra.innerHTML = '';
+}
+
+function renderFilePreview(inputEl, previewEl) {
+    if (!previewEl) return;
+    previewEl.innerHTML = '';
+    const files = Array.from(inputEl.files || []);
+    files.forEach(file => {
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            const img = document.createElement('img');
+            img.src = ev.target.result;
+            img.style.width = '56px';
+            img.style.height = '56px';
+            img.style.objectFit = 'cover';
+            img.style.borderRadius = '6px';
+            img.style.border = '1px solid #cbd5e1';
+            img.style.marginRight = '4px';
+            previewEl.appendChild(img);
+        };
+        reader.readAsDataURL(file);
+    });
+}
+
+function renderExistingProductImages(prod) {
+    if (!elements.prodExistingImagesWrap || !elements.prodExistingImages) return;
+    const items = prod && prod.image_items ? prod.image_items : [];
+    if (items.length === 0) {
+        elements.prodExistingImagesWrap.style.display = 'none';
+        elements.prodExistingImages.innerHTML = '';
+        return;
+    }
+    elements.prodExistingImagesWrap.style.display = 'block';
+    elements.prodExistingImages.innerHTML = '';
+    items.forEach(item => {
+        const card = document.createElement('div');
+        card.style.cssText = 'display:flex; flex-direction:column; align-items:center; gap:0.3rem; background:#fff; border:1px solid #cbd5e1; border-radius:8px; padding:0.45rem; width:105px;';
+        const safeUrl = item.url.replace(/'/g, "\\'");
+        card.innerHTML = `
+            <img src="${item.url}" alt="${escapeHtmlAttr(item.filename)}" style="width:72px; height:72px; object-fit:cover; border-radius:5px; cursor:pointer;" onclick="window.open('${safeUrl}', '_blank')">
+            <div style="font-size:0.7rem; color:var(--text-secondary); max-width:95px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtmlAttr(item.filename)}">${escapeHtmlAttr(item.filename)}</div>
+            <button type="button" class="btn btn-secondary btn-remove-existing-img" style="padding:0.15rem 0.45rem; font-size:0.72rem; color:var(--danger); border-color:rgba(239,68,68,0.25);">🗑️ 削除</button>
+        `;
+        card.querySelector('.btn-remove-existing-img').addEventListener('click', () => deleteProductImage(prod.id, item.filename));
+        elements.prodExistingImages.appendChild(card);
+    });
+}
+
+function openProductModal(prod = null) {
+    clearProductModalFiles();
+    if (prod) {
+        elements.productModalTitle.textContent = `✏️ 商品編集（#${prod.item_number} ${prod.product_code}）`;
+        elements.prodEditId.value = prod.id;
+        elements.prodItemNumber.value = prod.item_number || '';
+        elements.prodCategory.value = prod.category || '';
+        elements.prodCode.value = prod.product_code || '';
+        elements.prodName.value = prod.product_name || '';
+        elements.prodBodyColor.value = prod.body_color || '';
+        elements.prodDesign.value = prod.design || '1パターン';
+        elements.prodRetailPrice.value = prod.retail_price ?? '';
+        elements.prodWholesalePrice.value = prod.wholesale_price ?? '';
+        elements.prodIsVisible.checked = Boolean(prod.is_visible);
+        renderExistingProductImages(prod);
+    } else {
+        elements.productModalTitle.textContent = '📦 新規商品登録';
+        elements.prodEditId.value = '';
+        elements.prodItemNumber.value = productMasterState.nextItemNumber || '';
+        elements.prodCategory.value = '';
+        elements.prodCode.value = '';
+        elements.prodName.value = '';
+        elements.prodBodyColor.value = '';
+        elements.prodDesign.value = '1パターン';
+        elements.prodRetailPrice.value = '';
+        elements.prodWholesalePrice.value = '';
+        elements.prodIsVisible.checked = true;
+        renderExistingProductImages(null);
+    }
+    elements.productModal.classList.add('active');
+}
+
+function closeProductModal() {
+    if (elements.productModal) {
+        elements.productModal.classList.remove('active');
+    }
+}
+
+async function resizeImageIfNeeded(file, maxDim = 1200) {
+    if (!elements.prodAutoResize || !elements.prodAutoResize.checked) return file;
+    if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
+
+    return new Promise((resolve) => {
+        const img = new Image();
+        const objectUrl = URL.createObjectURL(file);
+        img.onload = () => {
+            URL.revokeObjectURL(objectUrl);
+            const { width, height } = img;
+            if (width <= maxDim && height <= maxDim && file.size <= 800 * 1024) {
+                resolve(file);
+                return;
+            }
+            const scale = Math.min(1, maxDim / Math.max(width, height));
+            const targetW = Math.round(width * scale);
+            const targetH = Math.round(height * scale);
+            const canvas = document.createElement('canvas');
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, targetW, targetH);
+            const outType = (file.type === 'image/jpeg' || file.type === 'image/jpg') ? 'image/jpeg' : 'image/png';
+            const quality = outType === 'image/jpeg' ? 0.88 : undefined;
+            canvas.toBlob((blob) => {
+                if (!blob) {
+                    resolve(file);
+                    return;
+                }
+                const ext = outType === 'image/jpeg' ? '.jpg' : '.png';
+                const base = file.name.replace(/\.[^.]+$/, '');
+                resolve(new File([blob], base + ext, { type: outType }));
+            }, outType, quality);
+        };
+        img.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            resolve(file);
+        };
+        img.src = objectUrl;
+    });
+}
+
+async function uploadProductImageFile(productId, slot, file) {
+    const processedFile = await resizeImageIfNeeded(file);
+    const formData = new FormData();
+    formData.append('token', adminState.token);
+    formData.append('product_id', String(productId));
+    formData.append('slot', slot);
+    formData.append('file', processedFile);
+
+    const response = await fetch('/api/admin/products/upload-image', {
+        method: 'POST',
+        body: formData
+    });
+    if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.error || `画像(${file.name})のアップロードに失敗しました。`);
+    }
+    return await response.json();
+}
+
+async function saveProduct() {
+    const editId = elements.prodEditId.value.trim();
+    const payload = {
+        token: adminState.token,
+        id: editId ? parseInt(editId, 10) : undefined,
+        item_number: elements.prodItemNumber.value.trim(),
+        category: elements.prodCategory.value.trim(),
+        product_code: elements.prodCode.value.trim(),
+        product_name: elements.prodName.value.trim(),
+        body_color: elements.prodBodyColor.value.trim(),
+        design: elements.prodDesign.value.trim() || '1パターン',
+        retail_price: elements.prodRetailPrice.value.trim() || '0',
+        wholesale_price: elements.prodWholesalePrice.value.trim() || '0',
+        is_visible: elements.prodIsVisible.checked
+    };
+
+    if (!payload.category || !payload.product_code || !payload.product_name || !payload.body_color) {
+        showToast("カテゴリ・品番・商品名・ボディカラーは必須です。", "error");
+        return;
+    }
+
+    elements.btnProductSave.disabled = true;
+    elements.btnProductSave.textContent = "保存中...";
+    try {
+        const endpoint = editId ? '/api/admin/products/update' : '/api/admin/products/create';
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.error || "商品の保存に失敗しました。");
+        }
+
+        const productId = editId ? parseInt(editId, 10) : data.id;
+        const uploads = [];
+        if (elements.prodFileFront.files[0]) uploads.push(['front', elements.prodFileFront.files[0]]);
+        if (elements.prodFileBack.files[0]) uploads.push(['back', elements.prodFileBack.files[0]]);
+        Array.from(elements.prodFileExtra.files || []).forEach(f => uploads.push(['extra', f]));
+
+        for (const [slot, file] of uploads) {
+            await uploadProductImageFile(productId, slot, file);
+        }
+
+        showToast(editId ? "商品を更新しました！" : "新しい商品を登録し本番反映しました！");
+        closeProductModal();
+        await Promise.all([loadProductMaster(), loadPrintMaster()]);
+    } catch (error) {
+        showToast(error.message, "error");
+    } finally {
+        elements.btnProductSave.disabled = false;
+        elements.btnProductSave.textContent = "保存して本番反映";
+    }
+}
+
+async function deleteProductImage(productId, filename) {
+    if (!confirm(`画像「${filename}」を削除しますか？`)) return;
+    try {
+        const response = await fetch('/api/admin/products/delete-image', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token: adminState.token,
+                product_id: productId,
+                filename: filename
+            })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "画像の削除に失敗しました。");
+
+        showToast("画像を削除しました。");
+        await Promise.all([loadProductMaster(), loadPrintMaster()]);
+        const updated = productMasterState.products.find(p => p.id === productId);
+        if (updated) renderExistingProductImages(updated);
+    } catch (error) {
+        showToast(error.message, "error");
+    }
+}
+
+async function toggleProductVisibility(prod) {
+    try {
+        const response = await fetch('/api/admin/products/toggle-visibility', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token: adminState.token,
+                id: prod.id
+            })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "公開状態の変更に失敗しました。");
+        showToast(data.is_visible ? "公開に設定しました。" : "非公開に設定しました。");
+        await Promise.all([loadProductMaster(), loadPrintMaster()]);
+    } catch (error) {
+        showToast(error.message, "error");
+    }
+}
+
+async function deleteProduct(prod) {
+    if (!confirm(`商品「#${prod.item_number} ${prod.product_code} (${prod.body_color})」を注文リストから削除しますか？\n※過去の注文履歴データはそのまま残ります。`)) return;
+    try {
+        const response = await fetch('/api/admin/products/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token: adminState.token,
+                id: prod.id
+            })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "商品の削除に失敗しました。");
+        showToast("商品を削除しました。");
+        await Promise.all([loadProductMaster(), loadPrintMaster()]);
+    } catch (error) {
+        showToast(error.message, "error");
+    }
+}
+
+
 // 起動とイベント紐付け
 document.addEventListener('DOMContentLoaded', () => {
     initAuth();
@@ -1378,6 +1819,28 @@ document.addEventListener('DOMContentLoaded', () => {
     if (makerPrintBtn) {
         makerPrintBtn.addEventListener('click', () => {
             printElement('maker-print-area-wrapper');
+        });
+    }
+
+    // 商品マスタ管理イベント
+    if (elements.productSearchInput) elements.productSearchInput.addEventListener('input', renderProductMaster);
+    if (elements.productShowHidden) elements.productShowHidden.addEventListener('change', renderProductMaster);
+    if (elements.btnOpenProductCreate) elements.btnOpenProductCreate.addEventListener('click', () => openProductModal(null));
+    if (elements.closeProductModalBtn) elements.closeProductModalBtn.addEventListener('click', closeProductModal);
+    if (elements.btnProductCancel) elements.btnProductCancel.addEventListener('click', closeProductModal);
+    if (elements.btnProductSave) elements.btnProductSave.addEventListener('click', saveProduct);
+    if (elements.productModal) {
+        elements.productModal.addEventListener('click', (e) => {
+            if (e.target === elements.productModal) closeProductModal();
+        });
+    }
+    if (elements.prodFileFront) elements.prodFileFront.addEventListener('change', () => renderFilePreview(elements.prodFileFront, elements.prodPreviewFront));
+    if (elements.prodFileBack) elements.prodFileBack.addEventListener('change', () => renderFilePreview(elements.prodFileBack, elements.prodPreviewBack));
+    if (elements.prodFileExtra) elements.prodFileExtra.addEventListener('change', () => renderFilePreview(elements.prodFileExtra, elements.prodPreviewExtra));
+    if (elements.btnExportProductsCsv) {
+        elements.btnExportProductsCsv.addEventListener('click', () => {
+            const url = `/api/admin/products/export-csv?token=${encodeURIComponent(adminState.token)}`;
+            window.downloadPrintFile(url, `注文リスト_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.csv`);
         });
     }
 });

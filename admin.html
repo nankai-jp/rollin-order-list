@@ -276,6 +276,7 @@
         <div class="tabs">
             <button class="tab-btn active" data-tab="tab-customer-orders">👥 お客様からの注文履歴</button>
             <button class="tab-btn" data-tab="tab-maker-orders">🏭 製作業者への発注管理</button>
+            <button class="tab-btn" data-tab="tab-product-master">📦 商品マスタ管理</button>
             <button class="tab-btn" data-tab="tab-print-management">🎨 プリントデータ管理</button>
             <button class="tab-btn" data-tab="tab-maker-master">🏢 製作業者マスタ</button>
         </div>
@@ -436,6 +437,147 @@
 
                     <button class="btn btn-primary" id="btn-create-maker" style="width: 100%; background-color: #10b981; border-color: #10b981;">登録する</button>
                 </div>
+            </div>
+        </div>
+
+        <!-- タブ5: 商品マスタ管理 -->
+        <div id="tab-product-master" class="tab-content">
+            <div style="margin-bottom: 1.25rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap;">
+                <div style="font-size: 0.95rem; color: var(--text-secondary);">
+                    注文リストの商品追加・編集・画像登録・公開切替をオンラインで即時反映できます。
+                </div>
+                <div style="display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap;">
+                    <input type="text" id="product-search-input" placeholder="品番・商品名・カテゴリ・カラーで検索..." class="search-input" style="min-width: 240px;">
+                    <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.85rem; color: var(--text-secondary); cursor: pointer;">
+                        <input type="checkbox" id="product-show-hidden" checked>
+                        非公開も表示
+                    </label>
+                    <button class="btn btn-secondary" id="btn-export-products-csv" title="現在の商品リストをCSVでダウンロード">📥 CSVダウンロード</button>
+                    <button class="btn btn-primary" id="btn-open-product-create" style="background-color: #10b981; border-color: #10b981;">＋ 新規商品登録</button>
+                </div>
+            </div>
+
+            <div style="margin-bottom: 0.75rem; font-size: 0.85rem; color: var(--text-secondary);" id="product-master-summary"></div>
+
+            <div class="table-responsive">
+                <table class="history-table">
+                    <thead>
+                        <tr>
+                            <th style="width: 55px; text-align: center;">＃</th>
+                            <th style="width: 95px; text-align: center;">画像</th>
+                            <th style="width: 95px;">カテゴリ</th>
+                            <th style="width: 130px;">品番</th>
+                            <th>商品名</th>
+                            <th style="width: 110px;">ボディカラー</th>
+                            <th style="width: 95px;">デザイン</th>
+                            <th style="width: 85px; text-align: right;">販売価格</th>
+                            <th style="width: 85px; text-align: right;">卸価格</th>
+                            <th style="width: 85px; text-align: center;">状態</th>
+                            <th style="width: 210px; text-align: center;">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="product-master-tbody">
+                        <tr>
+                            <td colspan="11" style="text-align: center; padding: 2rem; color: var(--text-secondary);">
+                                商品マスタを読み込んでいます...
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- 商品登録・編集モーダル -->
+    <div class="modal" id="product-modal">
+        <div class="modal-content" style="max-width: 780px; padding: 2rem; max-height: 90vh; overflow-y: auto;">
+            <button class="close-btn" id="close-product-modal-btn" style="position: absolute; right: 1.5rem; top: 1rem;">&times;</button>
+            <h2 id="product-modal-title" style="font-size: 1.4rem; font-weight: 700; margin-bottom: 1.25rem; color: var(--text-primary);">📦 新規商品登録</h2>
+
+            <input type="hidden" id="prod-edit-id" value="">
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; margin-bottom: 1.25rem;">
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">＃（並び番号）</label>
+                    <input type="text" id="prod-item-number" placeholder="自動採番" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">カテゴリ <span style="color: var(--danger);">*</span></label>
+                    <input type="text" id="prod-category" list="prod-category-list" placeholder="例: Pullover / T-shirt" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                    <datalist id="prod-category-list"></datalist>
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">品番 <span style="color: var(--danger);">*</span></label>
+                    <input type="text" id="prod-code" placeholder="例: R3GOLFWT017" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">商品名 <span style="color: var(--danger);">*</span></label>
+                    <input type="text" id="prod-name" placeholder="例: NEW_ITEM" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">ボディカラー <span style="color: var(--danger);">*</span></label>
+                    <input type="text" id="prod-body-color" list="maker-bodies-list" placeholder="例: ブラック" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">デザイン</label>
+                    <input type="text" id="prod-design" value="1パターン" placeholder="例: 1パターン" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">販売価格（上代）</label>
+                    <input type="number" id="prod-retail-price" min="0" step="1" placeholder="例: 11800" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">卸価格（下代）</label>
+                    <input type="number" id="prod-wholesale-price" min="0" step="1" placeholder="例: 7080" style="width: 100%; padding: 0.55rem; border: 1px solid var(--border-color); border-radius: 6px; font-family: var(--font-main);">
+                </div>
+            </div>
+
+            <div style="margin-bottom: 1.25rem;">
+                <label style="display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.9rem; font-weight: 600; cursor: pointer;">
+                    <input type="checkbox" id="prod-is-visible" checked>
+                    お客様画面（注文リスト）に公開する
+                </label>
+            </div>
+
+            <!-- 商品画像登録エリア -->
+            <div id="prod-images-section" style="background-color: #f8fafc; border: 1px solid var(--border-color); border-radius: 10px; padding: 1.25rem; margin-bottom: 1.5rem;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
+                    <h3 style="font-size: 1rem; font-weight: 700; color: var(--text-primary); margin: 0;">🖼️ 商品画像の登録</h3>
+                    <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer;">
+                        <input type="checkbox" id="prod-auto-resize" checked>
+                        大きい画像を自動軽量化（推奨・長辺1200px）
+                    </label>
+                </div>
+
+                <!-- 登録済み画像一覧（編集時） -->
+                <div id="prod-existing-images-wrap" style="display: none; margin-bottom: 1rem;">
+                    <div style="font-size: 0.82rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.45rem;">現在登録されている画像：</div>
+                    <div id="prod-existing-images" style="display: flex; gap: 0.75rem; flex-wrap: wrap;"></div>
+                </div>
+
+                <!-- 新規アップロード枠 -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.85rem;">
+                    <div style="background: #fff; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 0.75rem;">
+                        <label style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">正面画像（1枚目）</label>
+                        <input type="file" id="prod-file-front" accept="image/*" style="width: 100%; font-size: 0.8rem;">
+                        <div id="prod-preview-front" style="margin-top: 0.4rem;"></div>
+                    </div>
+                    <div style="background: #fff; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 0.75rem;">
+                        <label style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">背面画像（2枚目・任意）</label>
+                        <input type="file" id="prod-file-back" accept="image/*" style="width: 100%; font-size: 0.8rem;">
+                        <div id="prod-preview-back" style="margin-top: 0.4rem;"></div>
+                    </div>
+                    <div style="background: #fff; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 0.75rem;">
+                        <label style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">その他画像（任意・複数可）</label>
+                        <input type="file" id="prod-file-extra" accept="image/*" multiple style="width: 100%; font-size: 0.8rem;">
+                        <div id="prod-preview-extra" style="margin-top: 0.4rem;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end; gap: 0.75rem; border-top: 1px solid var(--border-color); padding-top: 1rem;">
+                <button class="btn btn-secondary" id="btn-product-cancel">キャンセル</button>
+                <button class="btn btn-primary" id="btn-product-save" style="background-color: #10b981; border-color: #10b981;">保存して本番反映</button>
             </div>
         </div>
     </div>
@@ -687,6 +829,6 @@
         <span class="toast-message" id="toast-message"></span>
     </div>
 
-    <script src="admin.js?v=20260627_5"></script>
+    <script src="admin.js?v=20261219_1"></script>
 </body>
 </html>

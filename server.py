@@ -4,12 +4,25 @@ import json
 import urllib.parse
 import re
 import sqlite3
+import shutil
+import io
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = int(os.environ.get("PORT", 8000))
 CSV_FILENAME = "注文リスト.csv"
 BASE_FOLDER_NAME = os.environ.get("BASE_FOLDER_PATH", "注文リスト管理")
 DATABASE_FILE = os.environ.get("DATABASE_PATH", "database.db")
+ADMIN_PASSWORD = "rollin-admin"
+
+DISPLAY_HEADERS = [
+    '＃', 'ボディ\nタイプ', '品番', '商品名', 'ボディカラー', 'デザイン',
+    '販売価格', '卸価格',
+    'XS(Std)', 'S(Std)', 'M(Std)', 'L(Std)', 'XL(Std)', 'XXL(Std)',
+    'XS(BD)', 'S(BD)', 'M(BD)', 'L(BD)', 'XL(BD)', 'XXL(BD)',
+    '金額計'
+]
+VALID_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
 
 IS_DATABASE_FALLBACK = False
 DATABASE_ERROR_MESSAGE = ""
@@ -172,6 +185,76 @@ def init_db():
         default_maker_id = cursor.fetchone()[0]
         cursor.execute("UPDATE maker_orders SET maker_id = ? WHERE maker_id IS NULL", (default_maker_id,))
         conn.commit()
+
+        # Create products master table
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_number TEXT NOT NULL,
+            category TEXT NOT NULL,
+            product_code TEXT NOT NULL,
+            product_name TEXT NOT NULL,
+            body_color TEXT NOT NULL,
+            design TEXT NOT NULL,
+            retail_price REAL NOT NULL DEFAULT 0,
+            wholesale_price REAL NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_visible INTEGER NOT NULL DEFAULT 1,
+            deleted_images TEXT DEFAULT '[]',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+        conn.commit()
+
+        try:
+            cursor.execute("ALTER TABLE products ADD COLUMN deleted_images TEXT DEFAULT '[]'")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+
+        # Seed products from CSV if empty
+        cursor.execute("SELECT count(*) FROM products")
+        if cursor.fetchone()[0] == 0 and os.path.exists(CSV_FILENAME):
+            try:
+                with open(CSV_FILENAME, mode='r', encoding='cp932') as f:
+                    csv_rows = list(csv.reader(f))
+                if len(csv_rows) > 6:
+                    header = csv_rows[5]
+                    p_idx = header.index("品番")
+                    n_idx = header.index("商品名")
+                    sort_seq = 1
+                    for r in csv_rows[6:]:
+                        if len(r) <= max(p_idx, n_idx):
+                            continue
+                        p_val = r[p_idx].strip()
+                        n_val = r[n_idx].strip()
+                        if not p_val or not n_val:
+                            continue
+                        item_no = r[0].strip() if len(r) > 0 else str(sort_seq)
+                        cat_val = r[1].strip() if len(r) > 1 else ""
+                        b_val = r[4].strip() if len(r) > 4 else ""
+                        d_val = r[5].strip() if len(r) > 5 else ""
+                        try:
+                            retail_val = float(r[6].strip()) if len(r) > 6 and r[6].strip() else 0.0
+                        except ValueError:
+                            retail_val = 0.0
+                        try:
+                            wholesale_val = float(r[7].strip()) if len(r) > 7 and r[7].strip() else 0.0
+                        except ValueError:
+                            wholesale_val = 0.0
+                        cursor.execute("""
+                        INSERT INTO products (
+                            item_number, category, product_code, product_name,
+                            body_color, design, retail_price, wholesale_price,
+                            sort_order, is_visible, deleted_images
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]')
+                        """, (item_no, cat_val, p_val, n_val, b_val, d_val, retail_val, wholesale_val, sort_seq))
+                        sort_seq += 1
+                    conn.commit()
+                    print(f"Seeded {sort_seq - 1} products from {CSV_FILENAME}.")
+            except Exception as e:
+                print(f"WARNING: Failed to seed products from CSV: {str(e)}")
             
         conn.close()
         print("Database initialization successful.")
@@ -219,12 +302,144 @@ def find_product_folder(base_dir, product_code, product_name=None):
                 return item
     return None
 
+def format_price_str(val):
+    if val is None:
+        return "0"
+    try:
+        fval = float(val)
+        return str(int(fval)) if fval == int(fval) else str(fval)
+    except (ValueError, TypeError):
+        return str(val)
+
+def parse_deleted_images(raw):
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        return [str(x) for x in data] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def scan_product_assets(product_code, product_name, body_color, design, deleted_images=None):
+    """Scan persistent and local asset directories for product images and print files."""
+    if not product_code or not product_name:
+        return [], []
+    deleted_set = set(deleted_images or [])
+    cleaned_b = clean_folder_name(body_color or "")
+    cleaned_d = clean_folder_name(design or "")
+    subfolder_name = f"{cleaned_b}_{cleaned_d}"
+
+    folder_persistent = find_product_folder(BASE_FOLDER_NAME, product_code, product_name)
+    folder_local = find_product_folder("注文リスト管理", product_code, product_name)
+
+    path_persistent = os.path.join(BASE_FOLDER_NAME, folder_persistent, subfolder_name) if folder_persistent else None
+    path_local = os.path.join("注文リスト管理", folder_local, subfolder_name) if folder_local else None
+
+    scanned_images = set()
+    scanned_prints = set()
+    for folder_path in [path_persistent, path_local]:
+        if folder_path and os.path.exists(folder_path) and os.path.isdir(folder_path):
+            actual_parent = os.path.basename(os.path.dirname(folder_path))
+            for item in sorted(os.listdir(folder_path), key=natural_sort_key):
+                if item in deleted_set:
+                    continue
+                item_ext = os.path.splitext(item)[1].lower()
+                if item_ext in VALID_IMAGE_EXTS:
+                    scanned_images.add(f"/images/{actual_parent}/{subfolder_name}/{item}")
+            print_folder = os.path.join(folder_path, "print")
+            if os.path.exists(print_folder) and os.path.isdir(print_folder):
+                for f in os.listdir(print_folder):
+                    if os.path.isfile(os.path.join(print_folder, f)):
+                        scanned_prints.add(f)
+
+    return sorted(list(scanned_images), key=natural_sort_key), sorted(list(scanned_prints))
+
+def resolve_persistent_product_subfolder(product_code, product_name, body_color, design):
+    existing_folder = find_product_folder(BASE_FOLDER_NAME, product_code, product_name)
+    if not existing_folder:
+        existing_folder = find_product_folder("注文リスト管理", product_code, product_name)
+    cleaned_n = clean_folder_name(product_name)
+    cleaned_b = clean_folder_name(body_color)
+    cleaned_d = clean_folder_name(design)
+    folder_name = existing_folder if existing_folder else f"{product_code}_{cleaned_n}"
+    subfolder_name = f"{cleaned_b}_{cleaned_d}"
+    return folder_name, subfolder_name, os.path.join(BASE_FOLDER_NAME, folder_name, subfolder_name)
+
+def migrate_product_assets_dir(old_code, old_name, old_body, old_design, new_code, new_name, new_body, new_design):
+    """Preserve persistent and repo assets when a product's key attributes are edited."""
+    if (old_code, old_name, old_body, old_design) == (new_code, new_name, new_body, new_design):
+        return
+    old_sub = f"{clean_folder_name(old_body)}_{clean_folder_name(old_design)}"
+    new_sub = f"{clean_folder_name(new_body)}_{clean_folder_name(new_design)}"
+    new_parent = f"{new_code}_{clean_folder_name(new_name)}"
+    new_dir = os.path.join(BASE_FOLDER_NAME, new_parent, new_sub)
+
+    sources = []
+    p_old = find_product_folder(BASE_FOLDER_NAME, old_code, old_name)
+    if p_old:
+        sources.append((os.path.join(BASE_FOLDER_NAME, p_old, old_sub), True))
+    l_old = find_product_folder("注文リスト管理", old_code, old_name)
+    if l_old:
+        local_dir = os.path.join("注文リスト管理", l_old, old_sub)
+        if not sources or os.path.abspath(local_dir) != os.path.abspath(sources[0][0]):
+            sources.append((local_dir, False))
+
+    for src_dir, move_files in sources:
+        if not os.path.exists(src_dir) or not os.path.isdir(src_dir):
+            continue
+        if os.path.abspath(src_dir) == os.path.abspath(new_dir):
+            continue
+        os.makedirs(new_dir, exist_ok=True)
+        for item in os.listdir(src_dir):
+            src_item = os.path.join(src_dir, item)
+            dst_item = os.path.join(new_dir, item)
+            if os.path.isdir(src_item):
+                os.makedirs(dst_item, exist_ok=True)
+                for sub_item in os.listdir(src_item):
+                    s_sub = os.path.join(src_item, sub_item)
+                    d_sub = os.path.join(dst_item, sub_item)
+                    if os.path.isfile(s_sub) and not os.path.exists(d_sub):
+                        shutil.move(s_sub, d_sub) if move_files else shutil.copy2(s_sub, d_sub)
+            elif os.path.isfile(src_item) and not os.path.exists(dst_item):
+                shutil.move(src_item, dst_item) if move_files else shutil.copy2(src_item, dst_item)
+
+def get_product_name_from_master(product_code):
+    if not product_code:
+        return ""
+    product_code = product_code.strip()
+    try:
+        conn = sqlite3.connect(DATABASE_FILE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT product_name FROM products WHERE TRIM(product_code) = ? ORDER BY sort_order ASC, id ASC LIMIT 1", (product_code,))
+        row = cursor.fetchone()
+        conn.close()
+        if row and row[0]:
+            return row[0].strip()
+    except Exception as e:
+        print(f"Error reading DB for product name lookup: {e}")
+    return ""
+
 def get_original_body_color(product_code, preferred_body=None):
-    if not product_code or not os.path.exists(CSV_FILENAME):
+    if not product_code:
         return ""
     product_code = product_code.strip()
     if preferred_body:
         preferred_body = preferred_body.strip()
+    try:
+        conn = sqlite3.connect(DATABASE_FILE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT body_color FROM products WHERE TRIM(product_code) = ? ORDER BY sort_order ASC, id ASC", (product_code,))
+        db_colors = [r[0].strip() for r in cursor.fetchall() if r[0] and r[0].strip()]
+        conn.close()
+        if db_colors:
+            if preferred_body and preferred_body in db_colors:
+                return preferred_body
+            return db_colors[0]
+    except Exception as e:
+        print(f"Error reading DB for body color lookup: {e}")
+
+    if not os.path.exists(CSV_FILENAME):
+        return ""
     try:
         with open(CSV_FILENAME, mode='r', encoding='cp932') as f:
             reader = csv.reader(f)
@@ -252,6 +467,37 @@ def get_original_body_color(product_code, preferred_body=None):
     except Exception as e:
         print(f"Error reading CSV for body color lookup: {e}")
     return ""
+
+def parse_multipart_form(handler):
+    content_type = handler.headers.get('Content-Type', '')
+    if not content_type.startswith('multipart/form-data'):
+        return None, "Content-Type must be multipart/form-data"
+    content_length = int(handler.headers.get('Content-Length', 0))
+    post_data = handler.rfile.read(content_length)
+    boundary_match = re.search(r'boundary=([^;\s]+)', content_type)
+    if not boundary_match:
+        return None, "Boundary not found"
+    boundary = boundary_match.group(1).strip('"').encode('utf-8')
+    parts = post_data.split(b'--' + boundary)
+    res = {}
+    for part in parts:
+        if not part or part in (b'\r\n', b'--\r\n', b'--'):
+            continue
+        if b'\r\n\r\n' not in part:
+            continue
+        headers_part, body_part = part.split(b'\r\n\r\n', 1)
+        if body_part.endswith(b'\r\n'):
+            body_part = body_part[:-2]
+        headers_str = headers_part.decode('utf-8', errors='ignore')
+        disp = re.search(r'Content-Disposition:\s*form-data;\s*name="([^"]+)"(?:;\s*filename="([^"]*)")?', headers_str, re.IGNORECASE)
+        if disp:
+            name = disp.group(1)
+            filename = disp.group(2)
+            if filename is not None and filename != "":
+                res[name] = {"filename": filename, "content": body_part}
+            else:
+                res[name] = body_part.decode('utf-8', errors='ignore').strip()
+    return res, None
 
 class OrderManagerHandler(BaseHTTPRequestHandler):
     
@@ -341,124 +587,68 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             self.send_file(target_file, content_type)
             return
             
-        # CSVデータ取得 API
+        # 商品リストデータ取得 API (DBから取得、管理画面からのinclude_hidden指定にも対応)
         elif path == '/api/orders':
-            if not os.path.exists(CSV_FILENAME):
-                self.send_json({"error": "CSV file not found"}, 404)
+            query_params = urllib.parse.parse_qs(parsed_url.query)
+            include_hidden = query_params.get("include_hidden", ["0"])[0] == "1"
+            auth_token = query_params.get("token", [""])[0].strip()
+            if include_hidden and auth_token != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
                 return
-                
+
             try:
-                with open(CSV_FILENAME, mode='r', encoding='cp932') as f:
-                    reader = csv.reader(f)
-                    rows = list(reader)
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                where_clause = "" if include_hidden else "WHERE is_visible = 1"
+                cursor.execute(f"""
+                SELECT id, item_number, category, product_code, product_name,
+                       body_color, design, retail_price, wholesale_price,
+                       is_visible, deleted_images
+                FROM products
+                {where_clause}
+                ORDER BY sort_order ASC, id ASC
+                """)
+                prod_rows = cursor.fetchall()
+                conn.close()
             except Exception as e:
-                self.send_json({"error": f"Failed to read CSV: {str(e)}"}, 500)
+                self.send_json({"error": f"Failed to read products: {str(e)}"}, 500)
                 return
-                
-            if len(rows) < 6:
-                self.send_json({"error": "CSV must have at least 6 rows (header is at row 6)"}, 400)
-                return
-                
-            header = rows[5]
-            
-            try:
-                p_idx = header.index("品番")
-                n_idx = header.index("商品名")
-            except ValueError:
-                self.send_json({"error": "Header must contain '品番' and '商品名'"}, 400)
-                return
-                
-            # 表示用ヘッダーのマージ構築 (0〜18列分)
-            row5 = rows[5]
-            row6 = rows[6] if len(rows) > 6 else [""] * len(row5)
-            row7 = rows[7] if len(rows) > 7 else [""] * len(row5)
-            
-            display_headers = []
-            for idx in range(21):
-                h5 = row5[idx].strip() if idx < len(row5) else ""
-                h6 = row6[idx].strip() if idx < len(row6) else ""
-                h7 = row7[idx].strip() if idx < len(row7) else ""
-                
-                if idx == 4:
-                    display_headers.append("ボディカラー")
-                elif idx == 5:
-                    display_headers.append("デザイン")
-                elif idx >= 8 and idx <= 13:
-                    display_headers.append(f"{h7}(Std)")
-                elif idx >= 14 and idx <= 19:
-                    display_headers.append(f"{h7}(BD)")
-                else:
-                    val = h5 if h5 else (h6 if h6 else h7)
-                    display_headers.append(val)
-                    
+
             data_rows = []
-            # 7行目（インデックス6）からデータを走査
-            for i, r in enumerate(rows[6:], start=6):
-                # 列数が足りない場合はダミーで埋める
-                while len(r) < len(header):
-                    r.append("")
-                    
-                p_val = r[p_idx].strip()
-                n_val = r[n_idx].strip()
-                b_val = r[4].strip() if len(r) > 4 else ""
-                d_val = r[5].strip() if len(r) > 5 else ""
-                
-                # データをトリムした値に書き換えてフロントに送る＆保存時の安全性を高める
-                r[p_idx] = p_val
-                r[n_idx] = n_val
-                if len(r) > 4: r[4] = b_val
-                if len(r) > 5: r[5] = d_val
-                
-                # 品番と商品名の両方が存在する場合のみ「編集可能・画像フォルダあり」とする
-                is_editable = bool(p_val and n_val)
-                images = []
-                print_files = []
-                
-                if is_editable:
-                    cleaned_b = clean_folder_name(b_val)
-                    cleaned_d = clean_folder_name(d_val)
-                    subfolder_name = f"{cleaned_b}_{cleaned_d}"
-                    
-                    folder_persistent = find_product_folder(BASE_FOLDER_NAME, p_val, n_val)
-                    folder_local = find_product_folder("注文リスト管理", p_val, n_val)
-                    
-                    path_persistent = os.path.join(BASE_FOLDER_NAME, folder_persistent, subfolder_name) if folder_persistent else None
-                    path_local = os.path.join("注文リスト管理", folder_local, subfolder_name) if folder_local else None
-                    
-                    valid_exts = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
-                    
-                    # 永続ディスクとローカルの両方から画像をスキャン
-                    scanned_images = set()
-                    for folder_path in [path_persistent, path_local]:
-                        if folder_path and os.path.exists(folder_path) and os.path.isdir(folder_path):
-                            actual_parent = os.path.basename(os.path.dirname(folder_path))
-                            for item in sorted(os.listdir(folder_path), key=natural_sort_key):
-                                item_ext = os.path.splitext(item)[1].lower()
-                                if item_ext in valid_exts:
-                                    scanned_images.add(f"/images/{actual_parent}/{subfolder_name}/{item}")
-                    images = sorted(list(scanned_images), key=natural_sort_key)
-                                
-                    # プリントフォルダも両方から取得
-                    scanned_prints = set()
-                    for folder_path in [path_persistent, path_local]:
-                        if folder_path:
-                            print_folder = os.path.join(folder_path, "print")
-                            if os.path.exists(print_folder) and os.path.isdir(print_folder):
-                                for f in os.listdir(print_folder):
-                                    if os.path.isfile(os.path.join(print_folder, f)):
-                                        scanned_prints.add(f)
-                    print_files = sorted(list(scanned_prints))
-                
+            for pr in prod_rows:
+                pid, item_no, cat_val, p_val, n_val, b_val, d_val, retail_val, wholesale_val, is_vis, del_raw = pr
+                p_val = (p_val or "").strip()
+                n_val = (n_val or "").strip()
+                b_val = (b_val or "").strip()
+                d_val = (d_val or "").strip()
+                deleted_imgs = parse_deleted_images(del_raw)
+                images, print_files = scan_product_assets(p_val, n_val, b_val, d_val, deleted_imgs)
+
+                row_values = [
+                    item_no or "",
+                    cat_val or "",
+                    p_val,
+                    n_val,
+                    b_val,
+                    d_val,
+                    format_price_str(retail_val),
+                    format_price_str(wholesale_val),
+                    "", "", "", "", "", "",
+                    "", "", "", "", "", "",
+                    "0"
+                ]
                 data_rows.append({
-                    "original_index": i,
-                    "is_editable": is_editable,
-                    "values": r[:21],  # フロントには21列分（0〜20）だけ送る
+                    "original_index": pid,
+                    "product_id": pid,
+                    "is_editable": bool(p_val and n_val),
+                    "is_visible": bool(is_vis),
+                    "values": row_values,
                     "images": images,
                     "print_files": print_files
                 })
-                
+
             self.send_json({
-                "headers": display_headers,
+                "headers": DISPLAY_HEADERS,
                 "rows": data_rows
             })
             return
@@ -467,7 +657,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             query_params = urllib.parse.parse_qs(parsed_url.query)
             auth_token = query_params.get("token", [""])[0]
             
-            ADMIN_PASSWORD = "rollin-admin"
             if auth_token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -506,7 +695,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             auth_token = query_params.get("token", [""])[0]
             order_id = query_params.get("id", [""])[0]
             
-            ADMIN_PASSWORD = "rollin-admin"
             if auth_token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -819,7 +1007,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             token = query_params.get("token", [""])[0].strip()
             order_id = query_params.get("id", [""])[0]
             
-            ADMIN_PASSWORD = "rollin-admin"
             is_admin = (token == ADMIN_PASSWORD)
             maker_id = None
             
@@ -900,10 +1087,10 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                     body_color = ir[3].strip() if ir[3] else ""
                     design_val = ir[4].strip() if ir[4] else ""
                     
-                    # Fill missing product name from CSV if empty
+                    # Fill missing product name from DB/CSV if empty
                     if not product_name:
-                        product_name = ""
-                        if os.path.exists(CSV_FILENAME):
+                        product_name = get_product_name_from_master(product_code)
+                        if not product_name and os.path.exists(CSV_FILENAME):
                             try:
                                 with open(CSV_FILENAME, mode='r', encoding='cp932') as f:
                                     reader = csv.reader(f)
@@ -921,37 +1108,8 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                         if not product_name:
                             product_name = "（商品名不明）"
                     
-                    images = []
-                    print_files = []
-                    
                     original_body = body_color or get_original_body_color(product_code, body_val) or body_val
-                    cleaned_b = clean_folder_name(original_body)
-                    cleaned_d = clean_folder_name(design_val)
-                    subfolder_name = f"{cleaned_b}_{cleaned_d}"
-                    
-                    # Scan images and print files from both directories
-                    scanned_images = set()
-                    scanned_prints = set()
-                    valid_exts = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
-                    
-                    for base_dir in [BASE_FOLDER_NAME, "注文リスト管理"]:
-                        target_parent = find_product_folder(base_dir, product_code, product_name)
-                        if target_parent:
-                            folder_path = os.path.join(base_dir, target_parent, subfolder_name)
-                            if os.path.exists(folder_path) and os.path.isdir(folder_path):
-                                for item in sorted(os.listdir(folder_path), key=natural_sort_key):
-                                    item_ext = os.path.splitext(item)[1].lower()
-                                    if item_ext in valid_exts:
-                                        scanned_images.add(f"/images/{target_parent}/{subfolder_name}/{item}")
-                                        
-                            print_folder = os.path.join(folder_path, "print")
-                            if os.path.exists(print_folder) and os.path.isdir(print_folder):
-                                for f in os.listdir(print_folder):
-                                    if os.path.isfile(os.path.join(print_folder, f)):
-                                        scanned_prints.add(f)
-                                        
-                    images = sorted(list(scanned_images), key=natural_sort_key)
-                    print_files = sorted(list(scanned_prints))
+                    images, print_files = scan_product_assets(product_code, product_name, original_body, design_val)
                     
                     items.append({
                         "product_code": product_code,
@@ -976,7 +1134,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             query_params = urllib.parse.parse_qs(parsed_url.query)
             token = query_params.get("token", [""])[0].strip()
             
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1071,7 +1228,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             query_params = urllib.parse.parse_qs(parsed_url.query)
             token = query_params.get("token", [""])[0].strip()
             
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1093,7 +1249,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             query_params = urllib.parse.parse_qs(parsed_url.query)
             token = query_params.get("token", [""])[0].strip()
             
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1116,7 +1271,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             query_params = urllib.parse.parse_qs(parsed_url.query)
             token = query_params.get("token", [""])[0].strip()
             
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1142,6 +1296,140 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e)}, 500)
             return
 
+        elif path == '/api/admin/products':
+            query_params = urllib.parse.parse_qs(parsed_url.query)
+            token = query_params.get("token", [""])[0].strip()
+            if token != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            try:
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                cursor.execute("""
+                SELECT id, item_number, category, product_code, product_name,
+                       body_color, design, retail_price, wholesale_price,
+                       sort_order, is_visible, deleted_images, created_at, updated_at
+                FROM products
+                ORDER BY sort_order ASC, id ASC
+                """)
+                rows = cursor.fetchall()
+                conn.close()
+
+                products = []
+                categories = []
+                max_num = 0
+                for r in rows:
+                    pid, item_no, cat_val, p_code, p_name, b_color, d_val, retail, wholesale, sort_ord, is_vis, del_raw, c_at, u_at = r
+                    if cat_val and cat_val not in categories:
+                        categories.append(cat_val)
+                    if item_no and item_no.isdigit():
+                        max_num = max(max_num, int(item_no))
+                    deleted_imgs = parse_deleted_images(del_raw)
+                    images, print_files = scan_product_assets(p_code, p_name, b_color, d_val, deleted_imgs)
+                    image_items = [
+                        {"url": url, "filename": os.path.basename(urllib.parse.urlparse(url).path)}
+                        for url in images
+                    ]
+                    products.append({
+                        "id": pid,
+                        "item_number": item_no,
+                        "category": cat_val,
+                        "product_code": p_code,
+                        "product_name": p_name,
+                        "body_color": b_color,
+                        "design": d_val,
+                        "retail_price": retail,
+                        "wholesale_price": wholesale,
+                        "sort_order": sort_ord,
+                        "is_visible": bool(is_vis),
+                        "images": images,
+                        "image_items": image_items,
+                        "print_files": print_files,
+                        "created_at": c_at,
+                        "updated_at": u_at
+                    })
+                self.send_json({
+                    "products": products,
+                    "categories": categories,
+                    "next_item_number": str(max_num + 1)
+                })
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        elif path == '/api/admin/products/export-csv':
+            query_params = urllib.parse.parse_qs(parsed_url.query)
+            token = query_params.get("token", [""])[0].strip()
+            include_hidden = query_params.get("include_hidden", ["0"])[0] == "1"
+            if token != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            try:
+                header_rows = []
+                if os.path.exists(CSV_FILENAME):
+                    with open(CSV_FILENAME, mode='r', encoding='cp932') as f:
+                        existing = list(csv.reader(f))
+                    if len(existing) >= 8:
+                        header_rows = existing[:8]
+                if not header_rows:
+                    header_rows = [
+                        ["ご注文リスト"] + [""] * 21,
+                        [""] * 22,
+                        [""] * 22,
+                        [""] * 22,
+                        [""] * 22,
+                        ['＃', 'ボディ\nタイプ', '品番', '商品名', 'カラーパターン', '', '販売価格', '卸価格', '', '数量', '', '', '', '', '', '', '', '', '', '', '金額計', ''],
+                        ['', '', '', '', 'ボディ', 'デザイン'] + [''] * 16,
+                        [''] * 8 + ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '', '']
+                    ]
+
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                where_clause = "" if include_hidden else "WHERE is_visible = 1"
+                cursor.execute(f"""
+                SELECT item_number, category, product_code, product_name,
+                       body_color, design, retail_price, wholesale_price
+                FROM products
+                {where_clause}
+                ORDER BY sort_order ASC, id ASC
+                """)
+                prod_rows = cursor.fetchall()
+                conn.close()
+
+                buf = io.StringIO()
+                writer = csv.writer(buf, lineterminator='\r\n')
+                writer.writerows(header_rows)
+                for r in prod_rows:
+                    row_out = [
+                        r[0] or "",
+                        r[1] or "",
+                        r[2] or "",
+                        r[3] or "",
+                        r[4] or "",
+                        r[5] or "",
+                        format_price_str(r[6]),
+                        format_price_str(r[7]),
+                        "", "", "", "", "", "",
+                        "", "", "", "", "", "",
+                        "0", ""
+                    ]
+                    writer.writerow(row_out)
+
+                csv_bytes = buf.getvalue().encode('cp932', errors='replace')
+                filename = f"注文リスト_{datetime.now().strftime('%Y%m%d')}.csv"
+                quoted_filename = urllib.parse.quote(filename)
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/csv; charset=shift_jis')
+                self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quoted_filename}")
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(csv_bytes)
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
         elif path == '/api/download-print':
             query_params = urllib.parse.parse_qs(parsed_url.query)
             product_code = query_params.get("product_code", [""])[0].strip()
@@ -1151,7 +1439,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             filename_param = query_params.get("filename", [""])[0].strip()
             token = query_params.get("token", [""])[0].strip()
             
-            ADMIN_PASSWORD = "rollin-admin"
             is_valid_token = (token == ADMIN_PASSWORD)
             
             if not is_valid_token:
@@ -1433,7 +1720,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
                 return
                 
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1518,7 +1804,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
                 return
                 
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1601,7 +1886,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
                 return
                 
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1630,7 +1914,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
                 return
                 
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1661,7 +1944,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
                 return
                 
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1710,7 +1992,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
                 return
                 
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1744,55 +2025,12 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             return
 
         elif path == '/api/admin/upload-print':
-            content_type = self.headers.get('Content-Type', '')
-            if not content_type.startswith('multipart/form-data'):
-                self.send_json({"error": "Content-Type must be multipart/form-data"}, 400)
+            form_fields, err_msg = parse_multipart_form(self)
+            if err_msg:
+                self.send_json({"error": err_msg}, 400)
                 return
-                
-            # Read all body bytes
-            content_length = int(self.headers['Content-Length'])
-            post_data = self.rfile.read(content_length)
-            
-            boundary_parts = content_type.split("boundary=")
-            if len(boundary_parts) < 2:
-                self.send_json({"error": "Boundary not found"}, 400)
-                return
-            boundary = boundary_parts[1].encode('utf-8')
-            
-            def parse_multipart(data, bound):
-                parts = data.split(b'--' + bound)
-                res = {}
-                for part in parts:
-                    if not part or part == b'\r\n' or part == b'--\r\n' or part == b'--':
-                        continue
-                    if b'\r\n\r\n' not in part:
-                        continue
-                    headers_part, body_part = part.split(b'\r\n\r\n', 1)
-                    if body_part.endswith(b'\r\n'):
-                        body_part = body_part[:-2]
-                    
-                    headers_str = headers_part.decode('utf-8', errors='ignore')
-                    disposition_match = re.search(r'Content-Disposition:\s*form-data;\s*name="([^"]+)"(?:;\s*filename="([^"]+)")?', headers_str, re.IGNORECASE)
-                    if disposition_match:
-                        name = disposition_match.group(1)
-                        filename = disposition_match.group(2)
-                        if filename:
-                            res[name] = {
-                                "filename": filename,
-                                "content": body_part
-                            }
-                        else:
-                            res[name] = body_part.decode('utf-8', errors='ignore').strip()
-                return res
 
-            try:
-                form_fields = parse_multipart(post_data, boundary)
-            except Exception as e:
-                self.send_json({"error": f"Failed to parse multipart: {str(e)}"}, 400)
-                return
-                
             token = form_fields.get("token", "")
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
@@ -1803,34 +2041,353 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
             design = form_fields.get("design", "").strip()
             file_data = form_fields.get("file")
             
-            if not product_code or not product_name or not body or not design or not file_data:
+            if not product_code or not product_name or not body or not design or not isinstance(file_data, dict):
                 self.send_json({"error": "Missing required fields or file"}, 400)
                 return
                 
             try:
-                existing_folder = find_product_folder(BASE_FOLDER_NAME, product_code, product_name)
-                if not existing_folder:
-                    existing_folder = find_product_folder("注文リスト管理", product_code, product_name)
-                    
-                cleaned_n = clean_folder_name(product_name)
-                cleaned_b = clean_folder_name(body)
-                cleaned_d = clean_folder_name(design)
-                
-                folder_name = existing_folder if existing_folder else f"{product_code}_{cleaned_n}"
-                subfolder_name = f"{cleaned_b}_{cleaned_d}"
-                print_folder = os.path.join(BASE_FOLDER_NAME, folder_name, subfolder_name, "print")
-                
+                _, _, target_sub = resolve_persistent_product_subfolder(product_code, product_name, body, design)
+                print_folder = os.path.join(target_sub, "print")
                 os.makedirs(print_folder, exist_ok=True)
                 
-                # We no longer delete existing files, so multiple files can be uploaded!
-                filename = file_data["filename"]
-                filename = os.path.basename(filename)
+                filename = os.path.basename(file_data["filename"])
                 target_file_path = os.path.join(print_folder, filename)
                 
                 with open(target_file_path, "wb") as f:
                     f.write(file_data["content"])
                     
                 self.send_json({"status": "success", "filename": filename})
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        elif path == '/api/admin/products/create':
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length)
+            try:
+                req_data = json.loads(post_data.decode('utf-8'))
+            except Exception as e:
+                self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
+                return
+
+            if req_data.get("token", "") != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            category = str(req_data.get("category", "")).strip()
+            product_code = str(req_data.get("product_code", "")).strip()
+            product_name = str(req_data.get("product_name", "")).strip()
+            body_color = str(req_data.get("body_color", "")).strip()
+            design = str(req_data.get("design", "1パターン")).strip() or "1パターン"
+            item_number = str(req_data.get("item_number", "")).strip()
+            is_visible = 1 if req_data.get("is_visible", True) else 0
+
+            if not category or not product_code or not product_name or not body_color:
+                self.send_json({"error": "カテゴリ・品番・商品名・ボディカラーは必須です"}, 400)
+                return
+
+            try:
+                retail_price = float(req_data.get("retail_price", 0) or 0)
+                wholesale_price = float(req_data.get("wholesale_price", 0) or 0)
+            except ValueError:
+                self.send_json({"error": "価格は数値で入力してください"}, 400)
+                return
+
+            try:
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                if not item_number:
+                    cursor.execute("SELECT item_number FROM products")
+                    max_num = 0
+                    for (ino,) in cursor.fetchall():
+                        if ino and ino.strip().isdigit():
+                            max_num = max(max_num, int(ino.strip()))
+                    item_number = str(max_num + 1)
+
+                cursor.execute("SELECT COALESCE(MAX(sort_order), 0) FROM products")
+                next_sort = (cursor.fetchone()[0] or 0) + 1
+
+                cursor.execute("""
+                INSERT INTO products (
+                    item_number, category, product_code, product_name,
+                    body_color, design, retail_price, wholesale_price,
+                    sort_order, is_visible, deleted_images
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
+                """, (item_number, category, product_code, product_name,
+                      body_color, design, retail_price, wholesale_price,
+                      next_sort, is_visible))
+                new_id = cursor.lastrowid
+                conn.commit()
+                conn.close()
+                self.send_json({"status": "success", "id": new_id, "item_number": item_number})
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        elif path == '/api/admin/products/update':
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length)
+            try:
+                req_data = json.loads(post_data.decode('utf-8'))
+            except Exception as e:
+                self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
+                return
+
+            if req_data.get("token", "") != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            product_id = req_data.get("id")
+            category = str(req_data.get("category", "")).strip()
+            product_code = str(req_data.get("product_code", "")).strip()
+            product_name = str(req_data.get("product_name", "")).strip()
+            body_color = str(req_data.get("body_color", "")).strip()
+            design = str(req_data.get("design", "1パターン")).strip() or "1パターン"
+            item_number = str(req_data.get("item_number", "")).strip()
+            is_visible = 1 if req_data.get("is_visible", True) else 0
+
+            if not product_id or not category or not product_code or not product_name or not body_color:
+                self.send_json({"error": "ID・カテゴリ・品番・商品名・ボディカラーは必須です"}, 400)
+                return
+
+            try:
+                retail_price = float(req_data.get("retail_price", 0) or 0)
+                wholesale_price = float(req_data.get("wholesale_price", 0) or 0)
+            except ValueError:
+                self.send_json({"error": "価格は数値で入力してください"}, 400)
+                return
+
+            try:
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                cursor.execute("""
+                SELECT product_code, product_name, body_color, design, item_number
+                FROM products WHERE id = ?
+                """, (product_id,))
+                existing = cursor.fetchone()
+                if not existing:
+                    conn.close()
+                    self.send_json({"error": "Product not found"}, 404)
+                    return
+
+                old_code, old_name, old_body, old_design, old_item_no = existing
+                migrate_product_assets_dir(
+                    old_code, old_name, old_body, old_design,
+                    product_code, product_name, body_color, design
+                )
+
+                cursor.execute("""
+                UPDATE products
+                SET item_number = ?, category = ?, product_code = ?, product_name = ?,
+                    body_color = ?, design = ?, retail_price = ?, wholesale_price = ?,
+                    is_visible = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """, (item_number or old_item_no, category, product_code, product_name,
+                      body_color, design, retail_price, wholesale_price,
+                      is_visible, product_id))
+                conn.commit()
+                conn.close()
+                self.send_json({"status": "success"})
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        elif path == '/api/admin/products/toggle-visibility':
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length)
+            try:
+                req_data = json.loads(post_data.decode('utf-8'))
+            except Exception as e:
+                self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
+                return
+
+            if req_data.get("token", "") != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            product_id = req_data.get("id")
+            if not product_id:
+                self.send_json({"error": "Missing product id"}, 400)
+                return
+
+            try:
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                cursor.execute("SELECT is_visible FROM products WHERE id = ?", (product_id,))
+                row = cursor.fetchone()
+                if not row:
+                    conn.close()
+                    self.send_json({"error": "Product not found"}, 404)
+                    return
+                new_val = 0 if row[0] else 1
+                cursor.execute("UPDATE products SET is_visible = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (new_val, product_id))
+                conn.commit()
+                conn.close()
+                self.send_json({"status": "success", "is_visible": bool(new_val)})
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        elif path == '/api/admin/products/delete':
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length)
+            try:
+                req_data = json.loads(post_data.decode('utf-8'))
+            except Exception as e:
+                self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
+                return
+
+            if req_data.get("token", "") != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            product_id = req_data.get("id")
+            if not product_id:
+                self.send_json({"error": "Missing product id"}, 400)
+                return
+
+            try:
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM products WHERE id = ?", (product_id,))
+                conn.commit()
+                conn.close()
+                self.send_json({"status": "success"})
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        elif path == '/api/admin/products/upload-image':
+            form_fields, err_msg = parse_multipart_form(self)
+            if err_msg:
+                self.send_json({"error": err_msg}, 400)
+                return
+
+            if form_fields.get("token", "") != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            product_id = form_fields.get("product_id", "").strip()
+            slot = form_fields.get("slot", "extra").strip().lower()
+            file_data = form_fields.get("file")
+
+            if not product_id or not isinstance(file_data, dict):
+                self.send_json({"error": "Missing product_id or file"}, 400)
+                return
+
+            orig_filename = os.path.basename(file_data["filename"])
+            ext = os.path.splitext(orig_filename)[1].lower()
+            if ext not in VALID_IMAGE_EXTS:
+                self.send_json({"error": "対応していない画像形式です (PNG/JPG/GIF/WEBPのみ)"}, 400)
+                return
+
+            try:
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                cursor.execute("""
+                SELECT product_code, product_name, body_color, design, deleted_images
+                FROM products WHERE id = ?
+                """, (product_id,))
+                row = cursor.fetchone()
+                if not row:
+                    conn.close()
+                    self.send_json({"error": "Product not found"}, 404)
+                    return
+
+                p_code, p_name, b_color, d_val, del_raw = row
+                deleted_imgs = parse_deleted_images(del_raw)
+
+                _, _, target_sub = resolve_persistent_product_subfolder(p_code, p_name, b_color, d_val)
+                os.makedirs(target_sub, exist_ok=True)
+
+                if slot == "front":
+                    target_name = f"01_正面{ext}"
+                    for prev_ext in VALID_IMAGE_EXTS:
+                        prev_path = os.path.join(target_sub, f"01_正面{prev_ext}")
+                        if os.path.exists(prev_path):
+                            os.remove(prev_path)
+                elif slot == "back":
+                    target_name = f"02_背面{ext}"
+                    for prev_ext in VALID_IMAGE_EXTS:
+                        prev_path = os.path.join(target_sub, f"02_背面{prev_ext}")
+                        if os.path.exists(prev_path):
+                            os.remove(prev_path)
+                else:
+                    clean_base = clean_folder_name(os.path.splitext(orig_filename)[0]) or "image"
+                    target_name = f"03_{clean_base}{ext}" if not clean_base.startswith("03_") else f"{clean_base}{ext}"
+
+                target_path = os.path.join(target_sub, target_name)
+                with open(target_path, "wb") as f:
+                    f.write(file_data["content"])
+
+                if target_name in deleted_imgs:
+                    deleted_imgs = [x for x in deleted_imgs if x != target_name]
+                    cursor.execute("UPDATE products SET deleted_images = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                   (json.dumps(deleted_imgs, ensure_ascii=False), product_id))
+                    conn.commit()
+                conn.close()
+
+                images, _ = scan_product_assets(p_code, p_name, b_color, d_val, deleted_imgs)
+                self.send_json({"status": "success", "filename": target_name, "images": images})
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        elif path == '/api/admin/products/delete-image':
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length)
+            try:
+                req_data = json.loads(post_data.decode('utf-8'))
+            except Exception as e:
+                self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
+                return
+
+            if req_data.get("token", "") != ADMIN_PASSWORD:
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+
+            product_id = req_data.get("product_id")
+            filename = os.path.basename(str(req_data.get("filename", "")).strip())
+            if not product_id or not filename:
+                self.send_json({"error": "Missing product_id or filename"}, 400)
+                return
+
+            try:
+                conn = sqlite3.connect(DATABASE_FILE)
+                cursor = conn.cursor()
+                cursor.execute("""
+                SELECT product_code, product_name, body_color, design, deleted_images
+                FROM products WHERE id = ?
+                """, (product_id,))
+                row = cursor.fetchone()
+                if not row:
+                    conn.close()
+                    self.send_json({"error": "Product not found"}, 404)
+                    return
+
+                p_code, p_name, b_color, d_val, del_raw = row
+                deleted_imgs = parse_deleted_images(del_raw)
+
+                cleaned_b = clean_folder_name(b_color)
+                cleaned_d = clean_folder_name(d_val)
+                subfolder_name = f"{cleaned_b}_{cleaned_d}"
+                for base_dir in [BASE_FOLDER_NAME, "注文リスト管理"]:
+                    target_parent = find_product_folder(base_dir, p_code, p_name)
+                    if not target_parent:
+                        continue
+                    file_path = os.path.join(base_dir, target_parent, subfolder_name, filename)
+                    if os.path.exists(file_path) and os.path.isfile(file_path):
+                        os.remove(file_path)
+
+                if filename not in deleted_imgs:
+                    deleted_imgs.append(filename)
+                    cursor.execute("UPDATE products SET deleted_images = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                   (json.dumps(deleted_imgs, ensure_ascii=False), product_id))
+                    conn.commit()
+                conn.close()
+
+                images, _ = scan_product_assets(p_code, p_name, b_color, d_val, deleted_imgs)
+                self.send_json({"status": "success", "images": images})
             except Exception as e:
                 self.send_json({"error": str(e)}, 500)
             return
@@ -1851,7 +2408,6 @@ class OrderManagerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"Invalid JSON payload: {str(e)}"}, 400)
                 return
                 
-            ADMIN_PASSWORD = "rollin-admin"
             if token != ADMIN_PASSWORD:
                 self.send_json({"error": "Unauthorized"}, 401)
                 return
